@@ -1,6 +1,6 @@
 {
   "name": "@zachsents/term-helper",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "AI-powered command generator for your terminal",
   "type": "module",
   "bin": {

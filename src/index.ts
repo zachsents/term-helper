@@ -21,13 +21,20 @@ interface Options {
   explain: boolean
 }
 
-const commandSchema = z.object({
+const baseSchema = z.object({
   command: z.string().describe("The shell command to execute"),
+})
+
+const schemaWithExplanation = baseSchema.extend({
   explanation: z
     .string()
-    .optional()
     .describe("A brief explanation of what this command does"),
 })
+
+interface CommandResult {
+  command: string
+  explanation?: string
+}
 
 /** Detects the current shell from the SHELL env var */
 function detectShell(): string {
@@ -43,17 +50,21 @@ function logDebug(options: Options, message: string) {
 }
 
 /** Generates a shell command using message history */
-async function generateCommand(messages: Message[], options: Options) {
+async function generateCommand(
+  messages: Message[],
+  options: Options,
+): Promise<CommandResult> {
   const spinner = ora({
     text: "Generating command...",
     spinner: cliSpinners.dots,
   }).start()
 
   const start = performance.now()
+  const schema = options.explain ? schemaWithExplanation : baseSchema
 
   const { object, usage } = await generateObject({
     model: options.model,
-    schema: commandSchema,
+    schema,
     messages,
   })
 
@@ -111,21 +122,12 @@ async function getFollowUp(): Promise<string> {
 }
 
 /** Builds the system message for command generation */
-function buildSystemMessage(
-  shell: string,
-  includeExplanation: boolean,
-): Message {
-  const base = `You are a command-line expert. Generate shell commands for the user's requests.
-The user is using ${shell} shell. Only respond with valid commands for this shell.
-Keep commands simple and safe. Prefer common, well-known utilities.`
-
-  if (includeExplanation) {
-    return { role: "system", content: base }
-  }
-
+function buildSystemMessage(shell: string): Message {
   return {
     role: "system",
-    content: `${base}\nDo not include an explanation.`,
+    content: `You are a command-line expert. Generate shell commands for the user's requests.
+The user is using ${shell} shell. Only respond with valid commands for this shell.
+Keep commands simple and safe. Prefer common, well-known utilities.`,
   }
 }
 
@@ -135,7 +137,7 @@ async function handlePrompt(prompt: string, options: Options) {
   logDebug(options, `Detected shell: ${shell}`)
 
   const messages: Message[] = [
-    buildSystemMessage(shell, options.explain),
+    buildSystemMessage(shell),
     { role: "user", content: prompt },
   ]
 

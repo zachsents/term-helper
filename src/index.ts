@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
-import { spawn } from "node:child_process"
-import { input, select } from "@inquirer/prompts"
-import { generateObject } from "ai"
+import { execSync } from "node:child_process"
+import { confirm, input } from "@inquirer/prompts"
+import { stepCountIs, tool, ToolLoopAgent } from "ai"
 import cliSpinners from "cli-spinners"
 import { program } from "commander"
 import ora from "ora"
@@ -10,31 +10,12 @@ import { z } from "zod"
 
 const DEFAULT_MODEL = "openai/gpt-5.2"
 
-type Message =
-  | { role: "system"; content: string }
-  | { role: "user"; content: string }
-  | { role: "assistant"; content: string }
-
 interface Options {
   debug: boolean
   model: string
-  explain: boolean
 }
 
-const baseSchema = z.object({
-  command: z.string().describe("The shell command to execute"),
-})
-
-const schemaWithExplanation = baseSchema.extend({
-  explanation: z
-    .string()
-    .describe("A brief explanation of what this command does"),
-})
-
-interface CommandResult {
-  command: string
-  explanation?: string
-}
+let activeSpinner: ReturnType<typeof ora> | null = null
 
 /** Detects the current shell from the SHELL env var */
 function detectShell(): string {
@@ -49,133 +30,108 @@ function logDebug(options: Options, message: string) {
   }
 }
 
-/** Generates a shell command using message history */
-async function generateCommand(
-  messages: Message[],
-  options: Options,
-): Promise<CommandResult> {
-  const spinner = ora({
-    text: "Generating command...",
+/** Creates the agent with the runCommand tool */
+function createAgent(options: Options) {
+  const shell = detectShell()
+
+  const runCommandTool = tool({
+    description: "Execute a shell command. Returns success or error output.",
+    inputSchema: z.object({
+      command: z.string().describe("The shell command to execute"),
+    }),
+    execute: async ({ command }) => {
+      activeSpinner?.stop()
+      console.log(`\x1b[36m${command}\x1b[0m`)
+
+      const confirmed = await confirm({
+        message: "Run this command?",
+        default: true,
+      })
+
+      if (!confirmed) {
+        console.log("Cancelled.")
+        process.exit(0)
+      }
+
+      console.log(`\x1b[2m$ ${command}\x1b[0m`)
+
+      const start = performance.now()
+
+      try {
+        const output = execSync(command, {
+          encoding: "utf-8",
+          stdio: ["inherit", "pipe", "pipe"],
+          shell: shell,
+        })
+
+        logDebug(
+          options,
+          `Command execution: ${(performance.now() - start).toFixed(0)}ms`,
+        )
+
+        if (output.trim()) {
+          console.log(output)
+        }
+
+        return {
+          success: true,
+          output: output || "Command completed successfully.",
+        }
+      } catch (err) {
+        logDebug(
+          options,
+          `Command execution: ${(performance.now() - start).toFixed(0)}ms`,
+        )
+
+        const error = err as { stderr?: string; message?: string }
+        const errorOutput = error.stderr || error.message || "Command failed"
+        console.error(`\x1b[31m${errorOutput}\x1b[0m`)
+
+        activeSpinner = ora({
+          text: "Thinking...",
+          spinner: cliSpinners.dots,
+        }).start()
+
+        return { success: false, error: errorOutput }
+      }
+    },
+  })
+
+  return new ToolLoopAgent({
+    model: options.model,
+    instructions: `You are a command-line expert. Generate and run shell commands for the user's requests.
+The user is using ${shell} shell. Only use valid commands for this shell.
+Keep commands simple and safe. Prefer common, well-known utilities.
+Use the runCommand tool to execute commands. If a command fails, analyze the error and try a different approach.
+If a command might fail intentionally or the error is expected, handle it in the command itself (e.g., use || true, or check exit codes).`,
+    tools: {
+      runCommand: runCommandTool,
+    },
+    stopWhen: stepCountIs(5),
+  })
+}
+
+/** Main handler for processing a prompt */
+async function handlePrompt(prompt: string, options: Options) {
+  logDebug(options, `Detected shell: ${detectShell()}`)
+  logDebug(options, `Model: ${options.model}`)
+
+  const agent = createAgent(options)
+
+  activeSpinner = ora({
+    text: "Thinking...",
     spinner: cliSpinners.dots,
   }).start()
 
   const start = performance.now()
-  const schema = options.explain ? schemaWithExplanation : baseSchema
 
-  const { object, usage } = await generateObject({
-    model: options.model,
-    schema,
-    messages,
-  })
+  const result = await agent.generate({ prompt })
 
-  const elapsed = performance.now() - start
-  spinner.stop()
+  activeSpinner.stop()
+  activeSpinner = null
 
-  logDebug(options, `Model: ${options.model}`)
-  logDebug(options, `AI generation: ${elapsed.toFixed(0)}ms`)
-  if (usage) {
-    logDebug(
-      options,
-      `Tokens: ${usage.inputTokens} input, ${usage.outputTokens} output`,
-    )
-  }
-
-  return object
-}
-
-/** Executes a command in the current shell */
-async function executeCommand(command: string, options: Options) {
-  console.log(`\x1b[2m$ ${command}\x1b[0m`)
-
-  const start = performance.now()
-
-  await new Promise<void>((resolve) => {
-    const proc = spawn(command, { shell: true, stdio: "inherit" })
-    proc.on("close", () => resolve())
-  })
-
-  logDebug(
-    options,
-    `Command execution: ${(performance.now() - start).toFixed(0)}ms`,
-  )
-}
-
-type ConfirmAction = "run" | "revise" | "cancel"
-
-/** Prompts user to confirm, revise, or cancel the command */
-async function confirmCommand(): Promise<ConfirmAction> {
-  return select({
-    message: `Run this command?`,
-    choices: [
-      { name: "Yes, run it", value: "run" as const },
-      { name: "Revise", value: "revise" as const },
-      { name: "Cancel", value: "cancel" as const },
-    ],
-  })
-}
-
-/** Gets follow-up prompt from user to revise the command */
-async function getFollowUp(): Promise<string> {
-  return input({
-    message: ">",
-  })
-}
-
-/** Builds the system message for command generation */
-function buildSystemMessage(shell: string): Message {
-  return {
-    role: "system",
-    content: `You are a command-line expert. Generate shell commands for the user's requests.
-The user is using ${shell} shell. Only respond with valid commands for this shell.
-Keep commands simple and safe. Prefer common, well-known utilities.`,
-  }
-}
-
-/** Main handler for processing a prompt and running the generated command */
-async function handlePrompt(prompt: string, options: Options) {
-  const shell = detectShell()
-  logDebug(options, `Detected shell: ${shell}`)
-
-  const messages: Message[] = [
-    buildSystemMessage(shell),
-    { role: "user", content: prompt },
-  ]
-
-  let result = await generateCommand(messages, options)
-  messages.push({ role: "assistant", content: JSON.stringify(result) })
-
-  console.log(`\x1b[36m${result.command}\x1b[0m`)
-  if (result.explanation) {
-    console.log(`\x1b[2m${result.explanation}\x1b[0m`)
-  }
-
-  while (true) {
-    const action = await confirmCommand()
-
-    if (action === "run") {
-      await executeCommand(result.command, options)
-      break
-    }
-
-    if (action === "revise") {
-      const followUp = await getFollowUp()
-      if (!followUp.trim()) {
-        continue
-      }
-      messages.push({ role: "user", content: followUp })
-      result = await generateCommand(messages, options)
-      messages.push({ role: "assistant", content: JSON.stringify(result) })
-      console.log(`\x1b[36m${result.command}\x1b[0m`)
-      if (result.explanation) {
-        console.log(`\x1b[2m${result.explanation}\x1b[0m`)
-      }
-      continue
-    }
-
-    // cancel
-    console.log("Cancelled.")
-    break
-  }
+  logDebug(options, `Total time: ${(performance.now() - start).toFixed(0)}ms`)
+  logDebug(options, `Steps: ${result.steps.length}`)
 }
 
 /** Prompts the user for input when no argument is provided */
@@ -198,17 +154,15 @@ async function main() {
     .description("AI-powered command generator")
     .option("-d, --debug", "Show debug info and timings")
     .option("-m, --model <model>", "AI model to use", DEFAULT_MODEL)
-    .option("-e, --explain", "Include explanation of the command")
     .argument("[prompt...]", "Natural language description of the command")
     .action(
       async (
         promptParts: string[],
-        rawOptions: { debug?: boolean; model?: string; explain?: boolean },
+        rawOptions: { debug?: boolean; model?: string },
       ) => {
         const options: Options = {
           debug: rawOptions.debug ?? false,
           model: rawOptions.model ?? DEFAULT_MODEL,
-          explain: rawOptions.explain ?? false,
         }
         const prompt = promptParts.join(" ")
 

@@ -1,0 +1,28 @@
+{
+  "name": "term-helper",
+  "type": "module",
+  "bin": {
+    "ai": "./src/index.ts"
+  },
+  "scripts": {
+    "lint": "oxlint",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "check": "bun run lint && bun run format:check"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "oxlint": "^1.36.0",
+    "prettier": "^3.7.4",
+    "prettier-plugin-jsdoc": "^1.8.0"
+  },
+  "dependencies": {
+    "@ai-sdk/openai": "^3.0.2",
+    "@inquirer/prompts": "^8.1.0",
+    "ai": "^6.0.5",
+    "cli-spinners": "^3.3.0",
+    "commander": "^14.0.2",
+    "ora": "^9.0.0",
+    "zod": "^4.2.1"
+  }
+}

@@ -1,5 +1,6 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 
+import { spawn } from "node:child_process"
 import { input, select } from "@inquirer/prompts"
 import { generateObject } from "ai"
 import cliSpinners from "cli-spinners"
@@ -77,13 +78,10 @@ async function executeCommand(command: string, options: Options) {
 
   const start = performance.now()
 
-  const proc = Bun.spawn(["sh", "-c", command], {
-    stdout: "inherit",
-    stderr: "inherit",
-    stdin: "inherit",
+  await new Promise<void>((resolve) => {
+    const proc = spawn(command, { shell: true, stdio: "inherit" })
+    proc.on("close", () => resolve())
   })
-
-  await proc.exited
 
   logDebug(
     options,

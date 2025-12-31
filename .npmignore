@@ -1,0 +1,8 @@
+src
+*.ts
+!*.d.ts
+tsconfig.json
+.prettierrc.json
+.oxlintrc.json
+.vscode
+.gitignore

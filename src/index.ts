@@ -1,6 +1,5 @@
 #!/usr/bin/env bun
 
-import { openai } from "@ai-sdk/openai"
 import { input, select } from "@inquirer/prompts"
 import { generateObject } from "ai"
 import cliSpinners from "cli-spinners"
@@ -8,10 +7,24 @@ import { program } from "commander"
 import ora from "ora"
 import { z } from "zod"
 
+const DEFAULT_MODEL = "openai/gpt-5.2"
+
+type Message =
+  | { role: "system"; content: string }
+  | { role: "user"; content: string }
+  | { role: "assistant"; content: string }
+
+interface Options {
+  debug: boolean
+  model: string
+  explain: boolean
+}
+
 const commandSchema = z.object({
   command: z.string().describe("The shell command to execute"),
   explanation: z
     .string()
+    .optional()
     .describe("A brief explanation of what this command does"),
 })
 
@@ -21,30 +34,48 @@ function detectShell(): string {
   return shell.split("/").pop() ?? "sh"
 }
 
-/** Generates a shell command from a natural language prompt */
-async function generateCommand(prompt: string, shell: string) {
+/** Logs a debug message */
+function logDebug(options: Options, message: string) {
+  if (options.debug) {
+    console.log(`\x1b[33m[debug]\x1b[0m ${message}`)
+  }
+}
+
+/** Generates a shell command using message history */
+async function generateCommand(messages: Message[], options: Options) {
   const spinner = ora({
     text: "Generating command...",
     spinner: cliSpinners.dots,
   }).start()
 
-  const { object } = await generateObject({
-    model: openai("gpt-5-mini"),
-    schema: commandSchema,
-    prompt: `You are a command-line expert. Generate a shell command for the following request.
-The user is using ${shell} shell. Only respond with valid commands for this shell.
-Keep commands simple and safe. Prefer common, well-known utilities.
+  const start = performance.now()
 
-Request: ${prompt}`,
+  const { object, usage } = await generateObject({
+    model: options.model,
+    schema: commandSchema,
+    messages,
   })
 
+  const elapsed = performance.now() - start
   spinner.stop()
+
+  logDebug(options, `Model: ${options.model}`)
+  logDebug(options, `AI generation: ${elapsed.toFixed(0)}ms`)
+  if (usage) {
+    logDebug(
+      options,
+      `Tokens: ${usage.inputTokens} input, ${usage.outputTokens} output`,
+    )
+  }
+
   return object
 }
 
 /** Executes a command in the current shell */
-async function executeCommand(command: string) {
-  console.log(`\n\x1b[2m$ ${command}\x1b[0m\n`)
+async function executeCommand(command: string, options: Options) {
+  console.log(`\x1b[2m$ ${command}\x1b[0m`)
+
+  const start = performance.now()
 
   const proc = Bun.spawn(["sh", "-c", command], {
     stdout: "inherit",
@@ -53,51 +84,91 @@ async function executeCommand(command: string) {
   })
 
   await proc.exited
+
+  logDebug(
+    options,
+    `Command execution: ${(performance.now() - start).toFixed(0)}ms`,
+  )
 }
 
-type ConfirmAction = "run" | "edit" | "cancel"
+type ConfirmAction = "run" | "revise" | "cancel"
 
-/** Prompts user to confirm, edit, or cancel the command */
+/** Prompts user to confirm, revise, or cancel the command */
 async function confirmCommand(): Promise<ConfirmAction> {
   return select({
     message: `Run this command?`,
     choices: [
       { name: "Yes, run it", value: "run" as const },
-      { name: "Edit command", value: "edit" as const },
+      { name: "Revise", value: "revise" as const },
       { name: "Cancel", value: "cancel" as const },
     ],
   })
 }
 
-/** Gets edited command from user */
-async function getEditedCommand(original: string): Promise<string> {
+/** Gets follow-up prompt from user to revise the command */
+async function getFollowUp(): Promise<string> {
   return input({
-    message: "Edit command:",
-    default: original,
+    message: ">",
   })
 }
 
+/** Builds the system message for command generation */
+function buildSystemMessage(
+  shell: string,
+  includeExplanation: boolean,
+): Message {
+  const base = `You are a command-line expert. Generate shell commands for the user's requests.
+The user is using ${shell} shell. Only respond with valid commands for this shell.
+Keep commands simple and safe. Prefer common, well-known utilities.`
+
+  if (includeExplanation) {
+    return { role: "system", content: base }
+  }
+
+  return {
+    role: "system",
+    content: `${base}\nDo not include an explanation.`,
+  }
+}
+
 /** Main handler for processing a prompt and running the generated command */
-async function handlePrompt(prompt: string) {
+async function handlePrompt(prompt: string, options: Options) {
   const shell = detectShell()
-  const { command, explanation } = await generateCommand(prompt, shell)
+  logDebug(options, `Detected shell: ${shell}`)
 
-  console.log(`\n\x1b[36m${command}\x1b[0m`)
-  console.log(`\x1b[2m${explanation}\x1b[0m\n`)
+  const messages: Message[] = [
+    buildSystemMessage(shell, options.explain),
+    { role: "user", content: prompt },
+  ]
 
-  let currentCommand = command
+  let result = await generateCommand(messages, options)
+  messages.push({ role: "assistant", content: JSON.stringify(result) })
+
+  console.log(`\x1b[36m${result.command}\x1b[0m`)
+  if (result.explanation) {
+    console.log(`\x1b[2m${result.explanation}\x1b[0m`)
+  }
 
   while (true) {
     const action = await confirmCommand()
 
     if (action === "run") {
-      await executeCommand(currentCommand)
+      await executeCommand(result.command, options)
       break
     }
 
-    if (action === "edit") {
-      currentCommand = await getEditedCommand(currentCommand)
-      console.log(`\n\x1b[36m${currentCommand}\x1b[0m\n`)
+    if (action === "revise") {
+      const followUp = await getFollowUp()
+      if (!followUp.trim()) {
+        continue
+      }
+      messages.push({ role: "user", content: followUp })
+      result = await generateCommand(messages, options)
+      messages.push({ role: "assistant", content: JSON.stringify(result) })
+      console.log(`\x1b[36m${result.command}\x1b[0m`)
+      if (result.explanation) {
+        console.log(`\x1b[2m${result.explanation}\x1b[0m`)
+      }
       continue
     }
 
@@ -108,7 +179,7 @@ async function handlePrompt(prompt: string) {
 }
 
 /** Prompts the user for input when no argument is provided */
-async function promptMode() {
+async function promptMode(options: Options) {
   const prompt = await input({
     message: ">",
   })
@@ -118,21 +189,43 @@ async function promptMode() {
     process.exit(0)
   }
 
-  await handlePrompt(prompt)
+  await handlePrompt(prompt, options)
 }
 
-program
-  .name("ai")
-  .description("AI-powered command generator")
-  .argument("[prompt...]", "Natural language description of the command")
-  .action(async (promptParts: string[]) => {
-    const prompt = promptParts.join(" ")
+async function main() {
+  program
+    .name("ai")
+    .description("AI-powered command generator")
+    .option("-d, --debug", "Show debug info and timings")
+    .option("-m, --model <model>", "AI model to use", DEFAULT_MODEL)
+    .option("-e, --explain", "Include explanation of the command")
+    .argument("[prompt...]", "Natural language description of the command")
+    .action(
+      async (
+        promptParts: string[],
+        rawOptions: { debug?: boolean; model?: string; explain?: boolean },
+      ) => {
+        const options: Options = {
+          debug: rawOptions.debug ?? false,
+          model: rawOptions.model ?? DEFAULT_MODEL,
+          explain: rawOptions.explain ?? false,
+        }
+        const prompt = promptParts.join(" ")
 
-    if (prompt) {
-      await handlePrompt(prompt)
-    } else {
-      await promptMode()
-    }
-  })
+        if (prompt) {
+          await handlePrompt(prompt, options)
+        } else {
+          await promptMode(options)
+        }
+      },
+    )
 
-program.parse()
+  await program.parseAsync()
+}
+
+main().catch((error: unknown) => {
+  if (error instanceof Error && error.name === "ExitPromptError") {
+    process.exit(0)
+  }
+  throw error
+})
